@@ -256,16 +256,88 @@ export function parseNewsResourcesCsv(csvText = '') {
   return { news, resources };
 }
 
+export function normalizeSafeUrl(rawUrl = '') {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('/') || raw.startsWith('#') || /^https?:\/\//i.test(raw)) {
+    return raw;
+  }
+  return '';
+}
+
+export function normalizeImageUrl(rawUrl = '') {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) {
+    return { src: '', fallbackSrc: '', openUrl: '', driveId: '' };
+  }
+  const isRawDriveId = /^[a-zA-Z0-9_-]{20,}$/.test(raw);
+  const safeUrl = isRawDriveId ? raw : normalizeSafeUrl(raw);
+  if (!safeUrl) {
+    return { src: '', fallbackSrc: '', openUrl: '', driveId: '' };
+  }
+
+  const { driveId } = extractGoogleDriveId(safeUrl);
+  if (driveId) {
+    return {
+      src: `https://lh3.googleusercontent.com/d/${driveId}=w1600`,
+      fallbackSrc: `https://drive.google.com/thumbnail?id=${driveId}&sz=w1600`,
+      openUrl: `https://drive.google.com/file/d/${driveId}/view`,
+      driveId,
+    };
+  }
+
+  return {
+    src: safeUrl,
+    fallbackSrc: '',
+    openUrl: safeUrl,
+    driveId: '',
+  };
+}
+
+export function normalizePageLayout(rawLayout = '') {
+  const val = String(rawLayout || '').trim().toLowerCase();
+  if (!val) return '';
+  if (['活動海報', '海報', '活動', 'poster', 'event'].includes(val)) return 'poster';
+  if (['卡片列表', '卡片', 'cards', 'card'].includes(val)) return 'cards';
+  if (['時間表', '行程表', 'schedule', 'table'].includes(val)) return 'schedule';
+  if (['相片集', '相簿', '圖片集', 'gallery', 'photos'].includes(val)) return 'gallery';
+  if (['標準文章', '文章', 'article', 'prose'].includes(val)) return '';
+  return '';
+}
+
+export function normalizeNavSlot(rawSlot = '') {
+  const val = String(rawSlot || '').trim().toLowerCase();
+  if (!val) return 'none';
+  if (['主選單與頁尾', '選單與頁尾', 'both', 'header+footer'].includes(val)) return 'both';
+  if (['主選單', '頂部選單', '選單', 'header', 'nav', 'menu'].includes(val)) return 'header';
+  if (['頁尾', '底部', 'footer'].includes(val)) return 'footer';
+  if (['側欄', '繼續探索', 'sidebar'].includes(val)) return 'sidebar';
+  return 'none';
+}
+
 export function parsePagesCsv(csvText = '') {
   const rows = parseCsv(csvText);
   const pages = [];
 
   for (const row of rows) {
-    const path = pickField(row, ['頁面路徑', 'path', 'Path']);
+    const enabledRaw = pickField(row, ['顯示', 'enabled', 'Enabled']).toLowerCase();
+    if (['false', 'no', '0', '否', '隱藏'].includes(enabledRaw)) {
+      continue;
+    }
+
+    let path = pickField(row, ['頁面路徑', 'path', 'Path']);
     if (!path) continue;
+    if (!path.startsWith('/')) path = `/${path}`;
+    path = path.replace(/\/+$/, '') || '/';
 
     const title = pickField(row, ['頁面標題', 'title', 'Title']);
+    const category = pickField(row, ['分類', 'category', 'Category']);
+    const layout = normalizePageLayout(pickField(row, ['版面樣式', '版面', 'layout', 'Layout']));
     const rawContent = pickField(row, ['內容段落', 'content', 'Content']);
+    const rawImages = pickField(row, ['圖片連結', '圖片', 'images', 'image_url', 'Images']);
+    const ctaLabel = pickField(row, ['行動按鈕文字', '按鈕文字', 'cta_label', 'CTA Label']);
+    const ctaUrl = normalizeSafeUrl(pickField(row, ['行動按鈕連結', '按鈕連結', 'cta_url', 'CTA URL']));
+    const navSlot = normalizeNavSlot(pickField(row, ['顯示位置', '選單位置', 'nav_slot', 'show_in']));
     const rawDocLabels = pickField(row, ['附帶文件名稱', 'doc_label', 'doc_labels']);
     const rawDocUrls = pickField(row, ['附帶文件連結', 'doc_url', 'doc_urls']);
 
@@ -273,6 +345,31 @@ export function parsePagesCsv(csvText = '') {
       ? rawContent
           .split(/\r?\n/)
           .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+
+    const images = rawImages
+      ? rawImages
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            let caption = '';
+            let target = line;
+            const sepMatch = line.match(/[|｜]/);
+            if (sepMatch) {
+              const idx = sepMatch.index;
+              const left = line.slice(0, idx).trim();
+              const right = line.slice(idx + 1).trim();
+              if (right && (/^(https?:\/\/|\/)/i.test(right) || /^[a-zA-Z0-9_-]{20,}$/.test(right))) {
+                caption = left;
+                target = right;
+              }
+            }
+            const img = normalizeImageUrl(target);
+            if (!img.src) return null;
+            return { caption, ...img };
+          })
           .filter(Boolean)
       : [];
 
@@ -286,7 +383,7 @@ export function parsePagesCsv(csvText = '') {
     const documents = [];
     const docCount = Math.max(docLabels.length, docUrls.length);
     for (let i = 0; i < docCount; i += 1) {
-      const href = docUrls[i] || '';
+      const href = normalizeSafeUrl(docUrls[i] || '');
       const label = docLabels[i] || '';
       if (!href && !label) continue;
       documents.push({ label: label || '下載教會文件', href });
@@ -295,7 +392,13 @@ export function parsePagesCsv(csvText = '') {
     pages.push({
       path,
       title,
+      category,
+      layout,
       content,
+      images,
+      ctaLabel,
+      ctaUrl,
+      navSlot,
       documents,
     });
   }
