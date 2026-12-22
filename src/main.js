@@ -1,6 +1,11 @@
 import './style.css';
 import sitePagesData from './data/site-pages.json';
-import { extractGoogleDriveId } from './lib/sheetsCms.js';
+import {
+  extractGoogleDriveId,
+  normalizeImageUrl,
+  normalizePageLayout,
+  normalizeSafeUrl,
+} from './lib/sheetsCms.js';
 
 const defaultHeroSlides = [
   {
@@ -137,6 +142,7 @@ const cmsState = {
   settings: {},
   news: [],
   resources: [],
+  pages: [],
   pagesByPath: new Map(),
 };
 
@@ -350,6 +356,50 @@ function getGroupImage(group) {
   return readContentOverrides()[canonicalContentPath(group.path)]?.image || group.image;
 }
 
+function getDynamicCmsPages() {
+  if (!Array.isArray(cmsState.pages) || !cmsState.pages.length) return [];
+  const reserved = new Set([
+    '/',
+    normalizePath(sitePages.sermonArchivePage),
+    normalizePath(sitePages.contentManager),
+    normalizePath(sitePages.contentManagerLogin),
+  ]);
+  const staticPaths = new Set();
+  for (const p of sitePagesData) {
+    if (p?.path) staticPaths.add(normalizePath(p.path));
+  }
+  for (const g of fellowshipGroups) {
+    if (g?.path) staticPaths.add(normalizePath(g.path));
+    if (g?.legacyPath) staticPaths.add(normalizePath(g.legacyPath));
+  }
+
+  const seen = new Set();
+  const dynamicPages = [];
+  for (const p of cmsState.pages) {
+    if (!p?.path) continue;
+    const norm = normalizePath(p.path);
+    if (reserved.has(norm) || staticPaths.has(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+    const fallbackTitle = norm.split('/').filter(Boolean).pop() || '教會資訊';
+    dynamicPages.push({
+      path: norm,
+      title: p.title || fallbackTitle,
+      category: p.category || '教會資訊 · Church',
+      layout: p.layout || 'article',
+      content: Array.isArray(p.content) ? p.content : [],
+      images: Array.isArray(p.images) ? p.images : [],
+      ctaLabel: p.ctaLabel || '',
+      ctaUrl: p.ctaUrl || '',
+      navSlot: p.navSlot || 'none',
+      documents: Array.isArray(p.documents) ? p.documents : [],
+      links: [],
+      isDynamic: true,
+      hasOverride: true,
+    });
+  }
+  return dynamicPages;
+}
+
 function mergeLivePage(page) {
   if (!page || !cmsState.pagesByPath.size) return page;
   const canonical = canonicalContentPath(page.path);
@@ -364,9 +414,22 @@ function mergeLivePage(page) {
   return {
     ...page,
     title: live.title || page.title,
+    category: live.category || page.category,
+    layout: live.layout || page.layout || '',
     content: live.content?.length ? live.content : page.content,
+    images: live.images?.length ? live.images : (page.images || []),
+    ctaLabel: live.ctaLabel || page.ctaLabel || '',
+    ctaUrl: live.ctaUrl || page.ctaUrl || '',
+    navSlot: live.navSlot && live.navSlot !== 'none' ? live.navSlot : (page.navSlot || 'none'),
     documents: live.documents?.length ? live.documents : page.documents,
-    hasOverride: Boolean(page.hasOverride || hasContentDiff || hasTitleDiff),
+    hasOverride: Boolean(
+      page.hasOverride ||
+        hasContentDiff ||
+        hasTitleDiff ||
+        live.layout ||
+        live.images?.length ||
+        (live.ctaLabel && live.ctaUrl),
+    ),
   };
 }
 
@@ -450,6 +513,36 @@ function renderSiteHeader(currentPath, isSubpage = false) {
   const announcementAction = getSetting('announcement_action', '查看資料');
   const isExternalAnn = /^https?:\/\//i.test(announcementHref);
 
+  const builtInHeaderPaths = new Set([
+    '/',
+    normalizePath(sitePages.about),
+    normalizePath(sitePages.schedule),
+    normalizePath(sitePages.ministries),
+    normalizePath(sitePages.groups),
+    normalizePath(sitePages.news),
+    normalizePath(sitePages.sermons),
+    normalizePath(sitePages.sermonArchivePage),
+    normalizePath(sitePages.contact),
+    normalizePath(sitePages.contentManager),
+    normalizePath(sitePages.contentManagerLogin),
+  ]);
+  const seenHeader = new Set();
+  const customHeaderLinks = (Array.isArray(cmsState.pages) ? cmsState.pages : [])
+    .filter((p) => {
+      if (!p?.path || (p.navSlot !== 'header' && p.navSlot !== 'both')) return false;
+      const norm = normalizePath(p.path);
+      if (builtInHeaderPaths.has(norm) || seenHeader.has(norm)) return false;
+      seenHeader.add(norm);
+      return true;
+    })
+    .slice(0, 4)
+    .map((p) => {
+      const norm = normalizePath(p.path);
+      const label = p.title || norm.split('/').filter(Boolean).pop() || '頁面';
+      return `<a class="${isActive(norm)}" href="${localHref(norm)}">${escapeHtml(label)} <span>More</span></a>`;
+    })
+    .join('');
+
   return `
     <div class="announcement-bar">
       <div class="container announcement-inner">
@@ -472,6 +565,7 @@ function renderSiteHeader(currentPath, isSubpage = false) {
           <a class="${isActive(sitePages.news)}" href="${localHref(sitePages.news)}">最新消息 <span>News</span></a>
           <a class="${isActive(sitePages.sermons) || isActive(sitePages.sermonArchivePage) ? 'is-current' : ''}" href="${localHref(sitePages.sermons)}">講道錄音 <span>Sermons</span></a>
           <a href="${isSubpage ? '/#resources' : '#resources'}">資源下載 <span>Resources</span></a>
+          ${customHeaderLinks}
           <a class="nav-cta ${isActive(sitePages.contact)}" href="${localHref(sitePages.contact)}">聯絡教會 ${icon('arrow', 15)}</a>
         </nav>
       </div>
@@ -480,6 +574,35 @@ function renderSiteHeader(currentPath, isSubpage = false) {
 }
 
 function renderSiteFooter(subtitle = getSetting('footer_tagline', '在恩典裡相遇，在生活中同行。')) {
+  const builtInFooterPaths = new Set([
+    '/',
+    normalizePath(sitePages.schedule),
+    normalizePath(sitePages.groups),
+    normalizePath(sitePages.youth),
+    normalizePath(sitePages.children),
+    normalizePath(sitePages.library),
+    normalizePath(sitePages.sermons),
+    normalizePath(sitePages.sermonArchivePage),
+    normalizePath(sitePages.login),
+    normalizePath(sitePages.contentManager),
+    normalizePath(sitePages.contentManagerLogin),
+  ]);
+  const seenFooter = new Set();
+  const customFooterLinks = (Array.isArray(cmsState.pages) ? cmsState.pages : [])
+    .filter((p) => {
+      if (!p?.path || (p.navSlot !== 'footer' && p.navSlot !== 'both')) return false;
+      const norm = normalizePath(p.path);
+      if (builtInFooterPaths.has(norm) || seenFooter.has(norm)) return false;
+      seenFooter.add(norm);
+      return true;
+    })
+    .map((p) => {
+      const norm = normalizePath(p.path);
+      const label = p.title || norm.split('/').filter(Boolean).pop() || '頁面';
+      return `<a href="${localHref(norm)}">${escapeHtml(label)}</a>`;
+    })
+    .join('');
+
   return `
     <footer class="site-footer">
       <div class="container footer-inner">
@@ -495,6 +618,7 @@ function renderSiteFooter(subtitle = getSetting('footer_tagline', '在恩典裡�
           <a href="${localHref(sitePages.children)}">兒童部</a>
           <a href="${localHref(sitePages.library)}">圖書館</a>
           <a href="${localHref(sitePages.sermons)}">講道錄音</a>
+          ${customFooterLinks}
           <a href="${localHref(sitePages.login)}">會員登入</a>
           <a href="${localHref(sitePages.contentManagerLogin)}">內容管理</a>
         </nav>
@@ -1060,19 +1184,47 @@ function renderLibraryView(page) {
   `;
 }
 
-function renderPageContent(page) {
-  // If user applied a Google Sheets or local CMS override, render the standard prose view so edits are immediately reflected
-  if (!page.hasOverride) {
-    if (page.path === '/關於傳恩家') return renderAboutOverview();
-    if (page.path === '/關於傳恩家/本會歷史') return renderHistoryTimeline();
-    if (page.path === '/關於傳恩家/本會教牧同工') return renderStaffDirectory();
-    if (page.path === '/聚會時間') return renderScheduleView();
-    if (page.path === '/事工部門') return renderMinistriesOverview();
-    if (page.path === '/聯絡本會') return renderContactView();
-    if (page.path === '/圖書館' || page.path === '/圖書館/書目表') return renderLibraryView(page);
-  }
+function splitStructuredColumns(line = '') {
+  return String(line || '')
+    .split(/[|｜]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
 
-  const source = page.content?.length ? page.content : [page.title];
+function renderCmsImageTag(img, altFallback = '傳恩浸信會圖片', className = '') {
+  const safeSrc = normalizeSafeUrl(img?.src || '');
+  if (!safeSrc) return '';
+  const safeFallback = normalizeSafeUrl(img?.fallbackSrc || '');
+  const alt = escapeHtml(img?.caption || altFallback);
+  return `<img src="${escapeHtml(safeSrc)}" alt="${alt}"${className ? ` class="${escapeHtml(className)}"` : ''} referrerpolicy="no-referrer" loading="lazy"${safeFallback ? ` data-fallback-src="${escapeHtml(safeFallback)}" onerror="if(!this.dataset.fb&&this.dataset.fallbackSrc){this.dataset.fb='1';this.src=this.dataset.fallbackSrc;}"` : ''} />`;
+}
+
+function renderCmsGalleryGrid(images = [], altFallback = '傳恩浸信會圖片') {
+  const validImages = (images || []).filter((img) => normalizeSafeUrl(img?.src || ''));
+  if (!validImages.length) return '';
+  return `<div class="cms-gallery-grid">${validImages
+    .map((img) => {
+      const openHref = normalizeSafeUrl(img.openUrl || img.src);
+      return `<figure class="cms-gallery-item"><a href="${escapeHtml(openHref)}" target="_blank" rel="noreferrer">${renderCmsImageTag(img, altFallback, 'cms-gallery-thumb')}</a>${img.caption ? `<figcaption class="cms-gallery-caption">${escapeHtml(img.caption)}</figcaption>` : ''}</figure>`;
+    })
+    .join('')}</div>`;
+}
+
+function renderCmsCta(page) {
+  const label = String(page?.ctaLabel || '').trim();
+  const safeUrl = normalizeSafeUrl(page?.ctaUrl || '');
+  if (!label || !safeUrl) return '';
+  const isExternal = /^https?:\/\//i.test(safeUrl);
+  const href = isExternal ? escapeHtml(safeUrl) : localHref(safeUrl);
+  return `<div class="cms-cta-bar"><a class="button button-primary" href="${href}"${isExternal ? ' target="_blank" rel="noreferrer"' : ''}>${escapeHtml(label)} ${icon(isExternal ? 'external' : 'arrow', 15)}</a></div>`;
+}
+
+function renderProseBlocks(source = [], showEmptyFallback = true) {
+  if (!source.length) {
+    return showEmptyFallback
+      ? '<div class="page-prose"><div class="page-content-empty"><span>Grace to All</span><p>本頁內容會隨教會最新公告更新，歡迎查看下方相關文件或直接與我們聯絡。</p></div></div>'
+      : '';
+  }
   const lead = source[0];
   const blocks = source.slice(1);
   const blockMarkup = blocks.length
@@ -1087,8 +1239,146 @@ function renderPageContent(page) {
           return `<div class="page-content-block ${isHeading ? 'is-heading' : ''}">${isHeading ? `<h3>${safe}</h3>` : `<p>${safe}</p>`}<span class="content-index">${String(index + 1).padStart(2, '0')}</span></div>`;
         })
         .join('')
-    : '<div class="page-content-empty"><span>Grace to All</span><p>本頁內容會隨教會最新公告更新，歡迎查看下方相關文件或直接與我們聯絡。</p></div>';
+    : showEmptyFallback
+      ? '<div class="page-content-empty"><span>Grace to All</span><p>本頁內容會隨教會最新公告更新，歡迎查看下方相關文件或直接與我們聯絡。</p></div>'
+      : '';
   return `<div class="page-prose"><p class="page-lead">${escapeHtml(lead).replace(/\n/g, '<br />')}</p>${blockMarkup}</div>`;
+}
+
+function renderPosterLayout(page) {
+  const images = (page.images || []).filter((img) => normalizeSafeUrl(img?.src || ''));
+  const firstImg = images[0];
+  const extraImages = images.slice(1);
+  const posterMarkup = firstImg
+    ? `<figure class="cms-poster-figure"><a class="cms-poster-link" href="${escapeHtml(normalizeSafeUrl(firstImg.openUrl || firstImg.src))}" target="_blank" rel="noreferrer">${renderCmsImageTag(firstImg, page.title || '活動海報', 'cms-poster-img')}</a>${firstImg.caption ? `<figcaption class="cms-poster-caption">${escapeHtml(firstImg.caption)}</figcaption>` : ''}</figure>`
+    : '';
+
+  const metaItems = [];
+  const bodyLines = [];
+  for (const line of page.content || []) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) continue;
+    const isMeta = !/^https?:/i.test(trimmed) && /^[^：:]{1,18}[：:]\s*.+$/.test(trimmed);
+    if (isMeta) {
+      const match = trimmed.match(/^([^：:]+)[：:]\s*(.+)$/);
+      if (match) {
+        metaItems.push({ key: match[1].trim(), value: match[2].trim() });
+        continue;
+      }
+    }
+    bodyLines.push(trimmed);
+  }
+
+  const metaMarkup = metaItems.length
+    ? `<div class="cms-event-meta">${metaItems
+        .map(
+          (item) =>
+            `<div class="cms-event-meta-row"><strong>${escapeHtml(item.key)}</strong><span>${escapeHtml(item.value)}</span></div>`,
+        )
+        .join('')}</div>`
+    : '';
+
+  return `<div class="cms-poster-wrap">${posterMarkup}${metaMarkup}${renderProseBlocks(bodyLines, !posterMarkup && !metaMarkup)}${renderCmsGalleryGrid(extraImages, page.title || '活動圖片')}${renderCmsCta(page)}</div>`;
+}
+
+function renderCardsLayout(page) {
+  const lines = (page.content || []).map((l) => String(l || '').trim()).filter(Boolean);
+  const hasLead =
+    lines.length > 1 &&
+    !/[|｜]/.test(lines[0]) &&
+    lines.slice(1).some((line) => /[|｜]/.test(line));
+  const leadMarkup = hasLead ? `<p class="page-lead">${escapeHtml(lines[0]).replace(/\n/g, '<br />')}</p>` : '';
+  const cardLines = hasLead ? lines.slice(1) : lines;
+
+  const cardsMarkup = cardLines.length
+    ? `<div class="cms-card-grid">${cardLines
+        .map((line) => {
+          const parts = splitStructuredColumns(line);
+          if (parts.length === 1) {
+            return `<article class="cms-info-card"><p>${escapeHtml(parts[0])}</p></article>`;
+          }
+          if (parts.length === 2) {
+            return `<article class="cms-info-card"><h3>${escapeHtml(parts[0])}</h3><p>${escapeHtml(parts[1])}</p></article>`;
+          }
+          const kicker = parts[0];
+          const heading = parts[1];
+          const body = parts[2];
+          const rawLink = parts[3] ? normalizeSafeUrl(parts[3]) : '';
+          const isExternal = /^https?:\/\//i.test(rawLink);
+          const linkMarkup = rawLink
+            ? `<a class="cms-info-card-link" href="${isExternal ? escapeHtml(rawLink) : localHref(rawLink)}"${isExternal ? ' target="_blank" rel="noreferrer"' : ''}>查看詳情 ${icon(isExternal ? 'external' : 'arrow', 14)}</a>`
+            : '';
+          return `<article class="cms-info-card"><p class="cms-info-card-kicker">${escapeHtml(kicker)}</p><h3>${escapeHtml(heading)}</h3><p>${escapeHtml(body)}</p>${linkMarkup}</article>`;
+        })
+        .join('')}</div>`
+    : '<div class="page-content-empty"><span>Cards</span><p>可在 Google Sheet 內容段落中以「分類 | 標題 | 說明 | 連結」格式每行新增一張卡片。</p></div>';
+
+  return `${renderCmsGalleryGrid(page.images, page.title || '頁面圖片')}${leadMarkup}${cardsMarkup}${renderCmsCta(page)}`;
+}
+
+function renderScheduleLayout(page) {
+  const lines = (page.content || []).map((l) => String(l || '').trim()).filter(Boolean);
+  const hasLead =
+    lines.length > 1 &&
+    !/[|｜]/.test(lines[0]) &&
+    lines.slice(1).some((line) => /[|｜]/.test(line));
+  const leadMarkup = hasLead ? `<p class="page-lead">${escapeHtml(lines[0]).replace(/\n/g, '<br />')}</p>` : '';
+  const rowLines = hasLead ? lines.slice(1) : lines;
+
+  const listMarkup = rowLines.length
+    ? `<div class="cms-schedule-list">${rowLines
+        .map((line) => {
+          const parts = splitStructuredColumns(line);
+          if (parts.length === 1) {
+            return `<div class="cms-schedule-row"><div class="cms-schedule-time">—</div><div class="cms-schedule-main"><strong>${escapeHtml(parts[0])}</strong></div></div>`;
+          }
+          const time = parts[0];
+          const heading = parts[1];
+          const note = parts.slice(2).join(' · ');
+          return `<div class="cms-schedule-row"><div class="cms-schedule-time">${escapeHtml(time)}</div><div class="cms-schedule-main"><strong>${escapeHtml(heading)}</strong>${note ? `<p class="cms-schedule-note">${escapeHtml(note)}</p>` : ''}</div></div>`;
+        })
+        .join('')}</div>`
+    : '<div class="page-content-empty"><span>Schedule</span><p>可在 Google Sheet 內容段落中以「時間 | 項目 | 備註」格式每行新增一項行程。</p></div>';
+
+  return `${renderCmsGalleryGrid(page.images, page.title || '頁面圖片')}${leadMarkup}${listMarkup}${renderCmsCta(page)}`;
+}
+
+function renderGalleryLayout(page) {
+  const lines = (page.content || []).map((l) => String(l || '').trim()).filter(Boolean);
+  const galleryMarkup =
+    (page.images || []).some((img) => normalizeSafeUrl(img?.src || ''))
+      ? renderCmsGalleryGrid(page.images, page.title || '活動相片')
+      : '<div class="page-content-empty"><span>Gallery</span><p>尚未加入相片連結，可在 Google Sheet「圖片連結」欄位每行貼上 Google Drive 圖片分享連結。</p></div>';
+
+  return `${renderProseBlocks(lines, false)}${galleryMarkup}${renderCmsCta(page)}`;
+}
+
+function renderPageContent(page) {
+  if (page.isLoading) {
+    return `<div class="page-prose is-cms-loading"><div class="page-content-empty"><span>Loading</span><p>${escapeHtml(page.content?.[0] || '正在載入教會頁面內容，請稍候…')}</p></div></div>`;
+  }
+  if (page.isNotFound) {
+    return `<div class="page-prose"><div class="page-content-empty"><span>404 · Not Found</span><p>${escapeHtml(page.content?.[0] || '找不到此網址對應的頁面。')}</p></div>${renderCmsCta(page)}</div>`;
+  }
+
+  // If user applied a Google Sheets or local CMS override, render the chosen CMS template so edits are immediately reflected
+  if (!page.hasOverride) {
+    if (page.path === '/關於傳恩家') return renderAboutOverview();
+    if (page.path === '/關於傳恩家/本會歷史') return renderHistoryTimeline();
+    if (page.path === '/關於傳恩家/本會教牧同工') return renderStaffDirectory();
+    if (page.path === '/聚會時間') return renderScheduleView();
+    if (page.path === '/事工部門') return renderMinistriesOverview();
+    if (page.path === '/聯絡本會') return renderContactView();
+    if (page.path === '/圖書館' || page.path === '/圖書館/書目表') return renderLibraryView(page);
+  }
+
+  if (page.layout === 'poster') return renderPosterLayout(page);
+  if (page.layout === 'cards') return renderCardsLayout(page);
+  if (page.layout === 'schedule') return renderScheduleLayout(page);
+  if (page.layout === 'gallery') return renderGalleryLayout(page);
+
+  const source = page.content?.length ? page.content : [page.title];
+  return `${renderCmsGalleryGrid(page.images, page.title || '頁面圖片')}${renderProseBlocks(source, true)}${renderCmsCta(page)}`;
 }
 
 function renderPageLinks(page, pages) {
@@ -1114,7 +1404,27 @@ function renderPageLinks(page, pages) {
     )
     .map((candidate) => ({ label: pageDisplayTitle(candidate), path: candidate.path }));
 
-  const items = (sameCategory.length ? sameCategory : validLinks).slice(0, 8);
+  const sidebarDynamic = pages
+    .filter(
+      (candidate) =>
+        candidate.isDynamic &&
+        candidate.navSlot === 'sidebar' &&
+        candidate.path !== page.path &&
+        !isBlockedLink(candidate.path),
+    )
+    .map((candidate) => ({ label: pageDisplayTitle(candidate), path: candidate.path }));
+
+  const baseItems = sameCategory.length ? sameCategory : validLinks;
+  const seen = new Set();
+  const items = [];
+  for (const link of [...baseItems, ...sidebarDynamic]) {
+    const norm = normalizePath(link.path);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    items.push(link);
+    if (items.length >= 8) break;
+  }
+
   return items.length
     ? items
         .map(
@@ -1507,6 +1817,43 @@ function renderContentManager(pages) {
                 <button class="button button-primary" id="cms-copy-row-btn" type="button">複製 Google Sheets 一行資料 ${icon('arrow', 15)}</button>
                 <p id="cms-copy-status" class="cms-copy-status" role="status" aria-live="polite"></p>
               </div>
+              <hr class="cms-helper-divider" />
+              <h3 class="cms-helper-sub">新增或更新子頁 — 版面範本與一鍵複製</h3>
+              <p class="side-note" style="margin:0 0 14px">填妥後點擊複製，直接貼到 Google Sheet「頁面內容」分頁的新一行，即可新增子頁並套用版面樣式（無需修改程式碼）。</p>
+              <div class="cms-form-grid">
+                <label class="manager-field"><span>頁面路徑 · Path</span><input id="cms-page-path" type="text" placeholder="例如：/活動/聖誕佈道會" /></label>
+                <label class="manager-field"><span>頁面標題 · Title</span><input id="cms-page-title" type="text" placeholder="例如：2026 聖誕佈道會" /></label>
+                <label class="manager-field"><span>分類 · Category</span><input id="cms-page-category" type="text" placeholder="例如：教會活動 · Events" /></label>
+                <label class="manager-field"><span>版面樣式 · Layout</span>
+                  <select id="cms-page-layout">
+                    <option value="標準文章">標準文章（article）</option>
+                    <option value="活動海報" selected>活動海報（poster）</option>
+                    <option value="卡片列表">卡片列表（cards）</option>
+                    <option value="時間表">時間表（schedule）</option>
+                    <option value="相片集">相片集（gallery）</option>
+                  </select>
+                </label>
+                <label class="manager-field"><span>顯示位置 · Nav Slot</span>
+                  <select id="cms-page-nav">
+                    <option value="僅限連結">僅限連結（不加入選單）</option>
+                    <option value="主選單">主選單（頂部導覽）</option>
+                    <option value="頁尾">頁尾連結</option>
+                    <option value="側欄">側欄「繼續探索」</option>
+                    <option value="主選單與頁尾">主選單與頁尾</option>
+                  </select>
+                </label>
+                <label class="manager-field"><span>附帶文件名稱（選填）</span><input id="cms-page-doc-label" type="text" placeholder="例如：活動報名表 PDF" /></label>
+                <label class="manager-field cms-span-2"><span>附帶文件連結（選填）</span><input id="cms-page-doc-url" type="url" placeholder="https://drive.google.com/file/d/.../view" /></label>
+                <label class="manager-field cms-span-2"><span>圖片連結（選填，每行一張，支援「圖片說明 | Google Drive 連結」）</span><textarea id="cms-page-images" class="cms-page-textarea" rows="2" placeholder="活動海報 | https://drive.google.com/file/d/.../view"></textarea></label>
+                <label class="manager-field cms-span-2"><span>內容段落（每行一段）</span><textarea id="cms-page-content" class="cms-page-textarea" rows="4" placeholder="日期：2026 年 12 月 24 日（四）&#10;時間：晚上 7:30 – 9:30&#10;地點：傳恩浸信會禮堂&#10;歡迎邀請親友一同參加，費用全免。"></textarea></label>
+                <label class="manager-field"><span>行動按鈕文字（選填）</span><input id="cms-page-cta-label" type="text" placeholder="例如：立即報名" /></label>
+                <label class="manager-field"><span>行動按鈕連結（選填）</span><input id="cms-page-cta-url" type="url" placeholder="https://forms.gle/... 或 /聯絡本會" /></label>
+              </div>
+              <div id="cms-page-preview" class="cms-drive-preview"></div>
+              <div class="cms-copy-row">
+                <button class="button button-primary" id="cms-copy-page-row-btn" type="button">複製「頁面內容」一行資料 ${icon('arrow', 15)}</button>
+                <p id="cms-page-copy-status" class="cms-copy-status" role="status" aria-live="polite"></p>
+              </div>
             </section>
             <div class="manager-layout">
               <section class="manager-panel manager-command-panel">
@@ -1653,6 +2000,157 @@ function initContentManager(pages) {
     if (copyStatusEl) {
       copyStatusEl.textContent = copied
         ? '已複製！請直接貼到 Google Sheet「講道錄音」分頁的新一行。'
+        : '請全選上方預覽文字手動複製。';
+    }
+  });
+
+  // Google Sheets Page Row Builder (Option 1: New Subpages & Layout Templates)
+  const pagePathInput = document.querySelector('#cms-page-path');
+  const pageTitleInput = document.querySelector('#cms-page-title');
+  const pageCategoryInput = document.querySelector('#cms-page-category');
+  const pageLayoutSelect = document.querySelector('#cms-page-layout');
+  const pageNavSelect = document.querySelector('#cms-page-nav');
+  const pageDocLabelInput = document.querySelector('#cms-page-doc-label');
+  const pageDocUrlInput = document.querySelector('#cms-page-doc-url');
+  const pageImagesInput = document.querySelector('#cms-page-images');
+  const pageContentInput = document.querySelector('#cms-page-content');
+  const pageCtaLabelInput = document.querySelector('#cms-page-cta-label');
+  const pageCtaUrlInput = document.querySelector('#cms-page-cta-url');
+  const pagePreviewEl = document.querySelector('#cms-page-preview');
+  const copyPageRowBtn = document.querySelector('#cms-copy-page-row-btn');
+  const pageCopyStatusEl = document.querySelector('#cms-page-copy-status');
+
+  const formatTsvCell = (value = '') => {
+    const str = String(value ?? '');
+    if (/[\n\r\t"]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+
+  const layoutPlaceholders = {
+    標準文章: '第一行將顯示為引言大字。\n第二行起每行成為一個內文段落。\n以冒號結尾的短句會自動成為小標題：',
+    活動海報: '日期：2026 年 12 月 24 日（四）\n時間：晚上 7:30 – 9:30\n地點：傳恩浸信會禮堂\n歡迎邀請親友一同參加，費用全免。',
+    卡片列表: '這裡可放一段簡短總覽引言。\n信仰初探 | 認識基督信仰 | 逢主日上午 11:30，歡迎新朋友參加。 | /聯絡本會\n聖經導讀 | 馬可福音查經 | 一起讀經討論，建立信仰根基。',
+    時間表: '營會第一天流程（每行格式：時間 | 項目 | 備註）\n09:30 – 10:00 | 集合報到 | 教會地下入口\n10:00 – 11:30 | 開營敬拜與信息 | 禮堂\n12:00 – 13:30 | 午膳與自由交流 | 飯堂',
+    相片集: '2026 堂慶感恩崇拜精彩回顧。\n（相片請貼在上方「圖片連結」欄位，每行一張）',
+  };
+
+  const buildPageRowData = () => {
+    let normPath = (pagePathInput?.value || '').trim();
+    if (normPath) {
+      if (!normPath.startsWith('/')) normPath = `/${normPath}`;
+      normPath = normPath.replace(/\/+$/, '') || '/';
+    }
+    const titleVal = (pageTitleInput?.value || '').trim();
+    const contentVal = (pageContentInput?.value || '').replace(/\r\n/g, '\n').trim();
+    const docLabelVal = (pageDocLabelInput?.value || '').trim();
+    const docUrlVal = (pageDocUrlInput?.value || '').trim();
+    const categoryVal = (pageCategoryInput?.value || '').trim();
+    const layoutVal = (pageLayoutSelect?.value || '標準文章').trim();
+    const imagesVal = (pageImagesInput?.value || '').replace(/\r\n/g, '\n').trim();
+    const ctaLabelVal = (pageCtaLabelInput?.value || '').trim();
+    const ctaUrlVal = (pageCtaUrlInput?.value || '').trim();
+    const navVal = (pageNavSelect?.value || '僅限連結').trim();
+    const enabledVal = 'TRUE';
+
+    const imageLines = imagesVal
+      ? imagesVal
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+      : [];
+    const driveImgCount = imageLines.filter((line) => {
+      const right = line.includes('|') || line.includes('｜') ? line.split(/[|｜]/).slice(1).join('|').trim() : line;
+      return Boolean(normalizeImageUrl(right).driveId);
+    }).length;
+
+    const cells = [
+      normPath,
+      titleVal,
+      contentVal,
+      docLabelVal,
+      docUrlVal,
+      categoryVal,
+      layoutVal,
+      imagesVal,
+      ctaLabelVal,
+      ctaUrlVal,
+      navVal === '僅限連結' ? '' : navVal,
+      enabledVal,
+    ];
+    const tsv = cells.map(formatTsvCell).join('\t');
+    return { normPath, layoutVal, imageCount: imageLines.length, driveImgCount, tsv };
+  };
+
+  const updatePageBuilderPreview = () => {
+    if (!pagePreviewEl) return;
+    if (pageContentInput && pageLayoutSelect) {
+      const hint = layoutPlaceholders[pageLayoutSelect.value];
+      if (hint) pageContentInput.placeholder = hint;
+    }
+    const { normPath, layoutVal, imageCount, driveImgCount, tsv } = buildPageRowData();
+    const pathLabel = normPath
+      ? `正規化網址：<code>${escapeHtml(normPath)}</code>`
+      : '尚未填寫頁面路徑（例如：/活動/聖誕佈道會）';
+    const layoutKey = normalizePageLayout(layoutVal) || 'article';
+    const imgLabel = imageCount
+      ? ` · 圖片：${imageCount} 張（含 ${driveImgCount} 張 Google Drive 圖片）`
+      : '';
+    pagePreviewEl.innerHTML = `
+      <div class="cms-drive-meta">
+        <span>${pathLabel} · 版面：<code>${escapeHtml(layoutVal)}</code>（${escapeHtml(layoutKey)}）${imgLabel}</span>
+      </div>
+      <pre class="cms-tsv-preview">${escapeHtml(tsv)}</pre>
+    `;
+  };
+
+  [
+    pagePathInput,
+    pageTitleInput,
+    pageCategoryInput,
+    pageLayoutSelect,
+    pageNavSelect,
+    pageDocLabelInput,
+    pageDocUrlInput,
+    pageImagesInput,
+    pageContentInput,
+    pageCtaLabelInput,
+    pageCtaUrlInput,
+  ].forEach((input) => {
+    input?.addEventListener('input', updatePageBuilderPreview);
+    input?.addEventListener('change', updatePageBuilderPreview);
+  });
+  updatePageBuilderPreview();
+
+  copyPageRowBtn?.addEventListener('click', async () => {
+    const { tsv } = buildPageRowData();
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(tsv);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      const ta = document.createElement('textarea');
+      ta.value = tsv;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      }
+      document.body.removeChild(ta);
+    }
+    if (pageCopyStatusEl) {
+      pageCopyStatusEl.textContent = copied
+        ? '已複製！請直接貼到 Google Sheet「頁面內容」分頁的新一行（第 1–12 欄）。'
         : '請全選上方預覽文字手動複製。';
     }
   });
@@ -1899,9 +2397,11 @@ function renderSubpage(page, pages, recordings = [], sermonSource = 'fallback') 
                   : ''
               }
               ${
-                page.path !== sitePages.sermonArchivePage
-                  ? `<div class="page-source-note">內容整理自教會原有頁面 · <a href="${escapeHtml(page.sourceUrl || fellowship?.sourceUrl || 'https://www.gracetoallchurch.org/')}" target="_blank" rel="noreferrer">查看原始頁面 ${icon('external', 12)}</a></div>`
-                  : ''
+                page.path === sitePages.sermonArchivePage || page.isLoading || page.isNotFound
+                  ? ''
+                  : page.isDynamic
+                    ? '<div class="page-source-note">內容由教會 Google Sheets 內容管理發佈 · Grace to All Church</div>'
+                    : `<div class="page-source-note">內容整理自教會原有頁面 · <a href="${escapeHtml(page.sourceUrl || fellowship?.sourceUrl || 'https://www.gracetoallchurch.org/')}" target="_blank" rel="noreferrer">查看原始頁面 ${icon('external', 12)}</a></div>`
               }
             </article>
 
@@ -2094,6 +2594,7 @@ async function renderRoute(
 
   try {
     const pages = sitePagesData;
+    const dynamicPages = getDynamicCmsPages();
     const archivePage = {
       path: sitePages.sermonArchivePage,
       title: '講道錄音檔案',
@@ -2102,7 +2603,7 @@ async function renderRoute(
       links: [{ label: '講道錄音', path: sitePages.sermons }],
       sourceUrl: sitePages.sermonArchive,
     };
-    const allPages = [...pages, archivePage];
+    const allPages = [...pages, ...dynamicPages, archivePage];
 
     if (path === sitePages.contentManagerLogin) {
       renderAdminLogin();
@@ -2148,13 +2649,38 @@ async function renderRoute(
 
     const fellowshipAlias = fellowshipByPath.get(path);
     const lookupPath = fellowshipAlias?.legacyPath || path;
-    const matched =
-      allPages.find((candidate) => normalizePath(candidate.path) === normalizePath(lookupPath)) ||
-      pages.find((candidate) => candidate.path === '/');
+    const matched = allPages.find((candidate) => normalizePath(candidate.path) === normalizePath(lookupPath));
+
+    if (!matched) {
+      const placeholderPage = !cmsState.loaded
+        ? {
+            path,
+            title: '載入中…',
+            category: '傳恩浸信會',
+            content: ['正在從教會內容管理系統載入此頁面，請稍候…'],
+            links: [],
+            isLoading: true,
+            hasOverride: true,
+          }
+        : {
+            path,
+            title: '找不到頁面',
+            category: '頁面提示 · Notice',
+            content: ['找不到此網址對應的頁面，可能已被移動、隱藏，或尚未在 Google Sheets 的「頁面內容」分頁中發佈。'],
+            ctaLabel: '返回教會首頁',
+            ctaUrl: '/',
+            links: [],
+            isNotFound: true,
+            hasOverride: true,
+          };
+      renderSubpage(placeholderPage, allPages);
+      if (!preserveScroll) scrollToHashOrTop(parsed.hash);
+      return;
+    }
 
     // Preserve canonical path for aliases like /團契小組/約書亞團
     const pageToRender = fellowshipAlias ? { ...matched, path: fellowshipAlias.path } : matched;
-    renderSubpage(applyStoredPageOverrides(pageToRender), allPages);
+    renderSubpage(pageToRender.isDynamic ? pageToRender : applyStoredPageOverrides(pageToRender), allPages);
     if (!preserveScroll) scrollToHashOrTop(parsed.hash);
   } catch (error) {
     console.error('Unable to render church page', error);
@@ -2166,7 +2692,15 @@ async function loadLiveCmsContent(force = false) {
   try {
     const response = await fetch('/api/content', { cache: force ? 'no-store' : 'default' });
     const contentType = response.headers.get('content-type') || '';
-    if (!response.ok || !contentType.includes('application/json')) return;
+    if (!response.ok || !contentType.includes('application/json')) {
+      cmsState.loaded = true;
+      if (document.querySelector('.is-cms-loading')) {
+        renderRoute(window.location.pathname + window.location.search + window.location.hash, {
+          preserveScroll: true,
+        });
+      }
+      return;
+    }
     const data = await response.json();
 
     cmsState.loaded = true;
@@ -2176,14 +2710,13 @@ async function loadLiveCmsContent(force = false) {
     cmsState.settings = data?.settings && typeof data.settings === 'object' ? data.settings : {};
     cmsState.news = Array.isArray(data?.news) ? data.news : [];
     cmsState.resources = Array.isArray(data?.resources) ? data.resources : [];
+    cmsState.pages = Array.isArray(data?.pages) ? data.pages : [];
 
     const nextPagesMap = new Map();
-    if (Array.isArray(data?.pages)) {
-      for (const page of data.pages) {
-        if (!page?.path) continue;
-        nextPagesMap.set(canonicalContentPath(page.path), page);
-        nextPagesMap.set(normalizePath(page.path), page);
-      }
+    for (const page of cmsState.pages) {
+      if (!page?.path) continue;
+      nextPagesMap.set(canonicalContentPath(page.path), page);
+      nextPagesMap.set(normalizePath(page.path), page);
     }
     cmsState.pagesByPath = nextPagesMap;
 
@@ -2199,13 +2732,24 @@ async function loadLiveCmsContent(force = false) {
 
     const activeTag = document.activeElement?.tagName;
     const isEditingForm = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
-    if (!isEditingForm && !force && cmsState.source === 'google-sheets' && currentPath !== sitePages.contentManager) {
+    const isShowingLoading = Boolean(document.querySelector('.is-cms-loading'));
+    if (
+      !isEditingForm &&
+      !force &&
+      currentPath !== sitePages.contentManager &&
+      (cmsState.source === 'google-sheets' || isShowingLoading)
+    ) {
       renderRoute(window.location.pathname + window.location.search + window.location.hash, {
         preserveScroll: true,
       });
     }
   } catch {
-    // keep built-in defaults if offline
+    cmsState.loaded = true;
+    if (document.querySelector('.is-cms-loading')) {
+      renderRoute(window.location.pathname + window.location.search + window.location.hash, {
+        preserveScroll: true,
+      });
+    }
   }
 }
 
